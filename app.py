@@ -67,6 +67,14 @@ class ResidentRegisterRequest(BaseModel):
     vehicle_type: str = "xe máy"
     face_embeddings: Optional[List[List[float]]] = None  # tối đa 5 vector, mỗi vector 512 số
 
+class ResidentUpdateRequest(BaseModel):
+    full_name: str
+    apartment: str
+    phone: Optional[str] = None
+    uid_rfid: str
+    plate_number: str
+    vehicle_type: str = "xe máy"
+
 class GateEventRequest(BaseModel):
     event_id: str
     gate_id: int
@@ -185,7 +193,7 @@ def register_parking(data: ResidentRegisterRequest):
             raise HTTPException(status_code=400, detail="Mã thẻ RFID này đã được sử dụng!")
 
         # 2. Kiểm tra xem biển số xe đã tồn tại chưa
-        cur.execute("SELECT vehicle_id FROM vehicles WHERE plate_number = %s;", (data.plate_number.strip(),))
+        cur.execute("SELECT vehicle_id FROM vehicles WHERE UPPER(plate_number) = UPPER(%s);", (data.plate_number.strip(),))
         if cur.fetchone():
             raise HTTPException(status_code=400, detail="Biển số xe này đã được đăng ký trước đó!")
 
@@ -207,7 +215,7 @@ def register_parking(data: ResidentRegisterRequest):
         cur.execute("""
             INSERT INTO vehicles (user_id, card_id, plate_number, vehicle_type, is_inside)
             VALUES (%s, %s, %s, %s, FALSE) RETURNING vehicle_id;
-        """, (user_id, card_id, data.plate_number.strip(), data.vehicle_type))
+        """, (user_id, card_id, data.plate_number.strip().upper(), data.vehicle_type))
         vehicle_id = cur.fetchone()["vehicle_id"]
 
         # 6. Lưu vector khuôn mặt (nếu có) vào face_embeddings
@@ -225,6 +233,51 @@ def register_parking(data: ResidentRegisterRequest):
             "card_id": card_id,
             "vehicle_id": vehicle_id
         }
+
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close()
+        conn.close()
+
+# SỬA THÔNG TIN CƯ DÂN (họ tên, căn hộ, SĐT, mã thẻ RFID, biển số, loại xe)
+@app.put("/api/residents/{user_id}", dependencies=[Depends(require_admin)])
+def update_resident(user_id: int, data: ResidentUpdateRequest):
+    full_name = data.full_name.strip()
+    apartment = data.apartment.strip()
+    phone = (data.phone or "").strip() or None
+    uid_rfid = data.uid_rfid.strip()
+    plate = data.plate_number.strip().upper()
+    vehicle_type = data.vehicle_type.strip()
+    if not (full_name and apartment and uid_rfid and plate and vehicle_type):
+        raise HTTPException(status_code=400, detail="Họ tên, căn hộ, mã thẻ, biển số và loại xe không được để trống!")
+
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT user_id FROM users WHERE user_id = %s AND role = 'resident';", (user_id,))
+        if not cur.fetchone():
+            raise HTTPException(status_code=404, detail="Không tìm thấy cư dân!")
+
+        # Trùng với cư dân KHÁC thì từ chối
+        cur.execute("SELECT card_id FROM cards WHERE uid_rfid = %s AND user_id <> %s;", (uid_rfid, user_id))
+        if cur.fetchone():
+            raise HTTPException(status_code=400, detail="Mã thẻ RFID này đang được cư dân khác sử dụng!")
+        cur.execute("SELECT vehicle_id FROM vehicles WHERE UPPER(plate_number) = UPPER(%s) AND user_id <> %s;", (plate, user_id))
+        if cur.fetchone():
+            raise HTTPException(status_code=400, detail="Biển số xe này đã được cư dân khác đăng ký!")
+
+        cur.execute("UPDATE users SET full_name = %s, apartment = %s, phone = %s WHERE user_id = %s;",
+                    (full_name, apartment, phone, user_id))
+        cur.execute("UPDATE cards SET uid_rfid = %s WHERE user_id = %s;", (uid_rfid, user_id))
+        cur.execute("UPDATE vehicles SET plate_number = %s, vehicle_type = %s WHERE user_id = %s;",
+                    (plate, vehicle_type, user_id))
+        conn.commit()
+        return {"status": "success", "message": "Đã cập nhật thông tin cư dân!"}
 
     except HTTPException:
         conn.rollback()
