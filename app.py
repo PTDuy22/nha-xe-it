@@ -16,6 +16,11 @@ DATABASE_URL = os.getenv("DATABASE_URL")      # Neon connection string (pooled)
 ADMIN_KEY = os.getenv("ADMIN_KEY", "")        # khóa cho trang web quản trị
 DEVICE_KEY = os.getenv("DEVICE_API_KEY", "")  # khóa cho Raspberry Pi / đầu đọc thẻ
 
+# Ngưỡng Sim_KM (%) cho buffalo_sc, chọn thực nghiệm trên Logitech C270 (báo cáo mục 4.4.1)
+FACE_THRESHOLD = float(os.getenv("FACE_THRESHOLD", "35.0"))
+FACE_DIM = 512
+MAX_FACES = 5
+
 app = FastAPI(title="Smart Parking Management System", version="1.0.0")
 
 app.add_middleware(
@@ -46,16 +51,33 @@ def get_db():
 from fastapi.responses import FileResponse, PlainTextResponse
 _BASE = os.path.dirname(os.path.abspath(__file__))
 
+_INDEX_CANDIDATES = (
+    os.path.join(_BASE, "public", "index.html"),
+    os.path.join(_BASE, "index.html"),
+    os.path.join(_BASE, "..", "frontend", "index.html"),   # cấu trúc repo hiện tại
+)
+
 @app.get("/", include_in_schema=False)
 def serve_home():
-    for p in (os.path.join(_BASE, "public", "index.html"), os.path.join(_BASE, "index.html")):
+    for p in _INDEX_CANDIDATES:
         if os.path.exists(p):
-            return FileResponse(p)
-    return PlainTextResponse("Không tìm thấy public/index.html trong bản deploy", status_code=404)
+            return FileResponse(os.path.normpath(p))
+    return PlainTextResponse("Không tìm thấy index.html (public/, backend/ hoặc ../frontend/)", status_code=404)
 
 @app.get("/api/health", include_in_schema=False)
 def health():
     return {"ok": True, "has_db_url": bool(DATABASE_URL), "has_admin_key": bool(ADMIN_KEY), "has_device_key": bool(DEVICE_KEY)}
+
+# Vector khuôn mặt: kiểm tra & chuyển sang dạng text "[...]" cho pgvector
+def validate_face_vectors(faces: List[List[float]]):
+    if len(faces) > MAX_FACES:
+        raise HTTPException(status_code=400, detail=f"Chỉ được gửi tối đa {MAX_FACES} vector khuôn mặt!")
+    for v in faces:
+        if len(v) != FACE_DIM or not all(math.isfinite(x) for x in v):
+            raise HTTPException(status_code=400, detail=f"Mỗi vector khuôn mặt phải có đúng {FACE_DIM} số hợp lệ!")
+
+def to_pgvector(v: List[float]) -> str:
+    return "[" + ",".join(repr(float(x)) for x in v) + "]"
 
 # Models
 class ResidentRegisterRequest(BaseModel):
@@ -82,6 +104,10 @@ class GateEventRequest(BaseModel):
     direction: str  # 'IN' hoặc 'OUT'
     plate_read: Optional[str] = None
     face_embedding: Optional[List[float]] = None
+
+class FaceUpdateRequest(BaseModel):
+    face_embeddings: List[List[float]]   # 1..5 vector, mỗi vector 512 số
+    replace: bool = True                 # True: xóa vector cũ rồi lưu mới; False: thêm vào (tổng <= 5)
 
 @app.get("/api/dashboard/stats", dependencies=[Depends(require_admin)])
 def get_dashboard_stats():
@@ -129,7 +155,8 @@ def get_residents():
         cur.execute("""
             SELECT u.user_id, u.full_name, u.apartment, u.phone, u.username, u.role, u.created_at,
                    c.card_id, c.uid_rfid, c.status AS card_status,
-                   v.vehicle_id, v.plate_number, v.vehicle_type, v.is_inside
+                   v.vehicle_id, v.plate_number, v.vehicle_type, v.is_inside,
+                   (SELECT COUNT(*) FROM face_embeddings f WHERE f.user_id = u.user_id) AS face_count
             FROM users u
             LEFT JOIN cards c ON u.user_id = c.user_id
             LEFT JOIN vehicles v ON u.user_id = v.user_id
@@ -178,11 +205,7 @@ def get_latest_scanned_card():
 def register_parking(data: ResidentRegisterRequest):
     # Vector khuôn mặt do tool host trên máy quản lý tính sẵn (không gửi ảnh lên server)
     faces = data.face_embeddings or []
-    if len(faces) > 5:
-        raise HTTPException(status_code=400, detail="Chỉ được gửi tối đa 5 vector khuôn mặt!")
-    for v in faces:
-        if len(v) != 512 or not all(math.isfinite(x) for x in v):
-            raise HTTPException(status_code=400, detail="Mỗi vector khuôn mặt phải có đúng 512 số hợp lệ!")
+    validate_face_vectors(faces)
 
     conn = get_db()
     cur = conn.cursor()
@@ -220,9 +243,8 @@ def register_parking(data: ResidentRegisterRequest):
 
         # 6. Lưu vector khuôn mặt (nếu có) vào face_embeddings
         for v in faces:
-            vec_text = "[" + ",".join(repr(float(x)) for x in v) + "]"
             cur.execute("INSERT INTO face_embeddings (user_id, embedding) VALUES (%s, %s::vector);",
-                        (user_id, vec_text))
+                        (user_id, to_pgvector(v)))
 
         conn.commit()
         return {
@@ -304,9 +326,83 @@ def delete_resident(user_id: int):
         cur.execute("DELETE FROM users WHERE user_id = %s;", (user_id,))
         conn.commit()
         return {"status": "success", "message": f"Đã hủy đăng ký giữ xe và thu hồi thẻ của cư dân {resident['full_name']} thành công!"}
+    except HTTPException:
+        conn.rollback()
+        raise
     except Exception as e:
         conn.rollback()
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close()
+        conn.close()
+
+# FACEID CHO CƯ DÂN ĐÃ ĐĂNG KÝ (vector do tool registration-tool tính sẵn trên máy quản lý)
+@app.get("/api/residents/{user_id}/face", dependencies=[Depends(require_admin)])
+def get_resident_face(user_id: int):
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT user_id, full_name FROM users WHERE user_id = %s AND role = 'resident';", (user_id,))
+        resident = cur.fetchone()
+        if not resident:
+            raise HTTPException(status_code=404, detail="Không tìm thấy cư dân!")
+        cur.execute("SELECT face_id, created_at FROM face_embeddings WHERE user_id = %s ORDER BY face_id;", (user_id,))
+        rows = cur.fetchall()
+        return {"user_id": user_id, "full_name": resident["full_name"], "face_count": len(rows), "faces": rows}
+    finally:
+        cur.close()
+        conn.close()
+
+@app.post("/api/residents/{user_id}/face", dependencies=[Depends(require_admin)])
+def update_resident_face(user_id: int, data: FaceUpdateRequest):
+    faces = data.face_embeddings
+    if not faces:
+        raise HTTPException(status_code=400, detail="Cần ít nhất 1 vector khuôn mặt!")
+    validate_face_vectors(faces)
+
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT user_id FROM users WHERE user_id = %s AND role = 'resident' FOR UPDATE;", (user_id,))
+        if not cur.fetchone():
+            raise HTTPException(status_code=404, detail="Không tìm thấy cư dân!")
+
+        if data.replace:
+            cur.execute("DELETE FROM face_embeddings WHERE user_id = %s;", (user_id,))
+        else:
+            cur.execute("SELECT COUNT(*) AS n FROM face_embeddings WHERE user_id = %s;", (user_id,))
+            n = cur.fetchone()["n"]
+            if n + len(faces) > MAX_FACES:
+                raise HTTPException(status_code=400,
+                                    detail=f"Cư dân đã có {n} vector, thêm {len(faces)} sẽ vượt quá {MAX_FACES}!")
+
+        for v in faces:
+            cur.execute("INSERT INTO face_embeddings (user_id, embedding) VALUES (%s, %s::vector);",
+                        (user_id, to_pgvector(v)))
+        cur.execute("SELECT COUNT(*) AS n FROM face_embeddings WHERE user_id = %s;", (user_id,))
+        total = cur.fetchone()["n"]
+        conn.commit()
+        return {"status": "success", "message": "Đã cập nhật FaceID cho cư dân!",
+                "face_vectors_saved": len(faces), "face_count": total}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close()
+        conn.close()
+
+@app.delete("/api/residents/{user_id}/face", dependencies=[Depends(require_admin)])
+def delete_resident_face(user_id: int):
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute("DELETE FROM face_embeddings WHERE user_id = %s;", (user_id,))
+        deleted = cur.rowcount
+        conn.commit()
+        return {"status": "success", "message": f"Đã xóa {deleted} vector khuôn mặt", "deleted": deleted}
     finally:
         cur.close()
         conn.close()
@@ -373,18 +469,19 @@ def process_gate_event(event: GateEventRequest):
             reason = "Biển số khớp hoàn toàn"
         else:
             # 4. Fallback nhận diện khuôn mặt nếu gửi kèm vector
-            if event.face_embedding and len(event.face_embedding) == 512:
+            if (event.face_embedding and len(event.face_embedding) == FACE_DIM
+                    and all(math.isfinite(x) for x in event.face_embedding)):
                 face_used = True
                 cur.execute("""
                     SELECT face_id, 1 - (embedding <=> %s::vector) AS sim
                     FROM face_embeddings
                     WHERE user_id = %s
                     ORDER BY sim DESC LIMIT 1;
-                """, (event.face_embedding, card_record["user_id"]))
+                """, (to_pgvector(event.face_embedding), card_record["user_id"]))
                 face_match = cur.fetchone()
                 if face_match and face_match["sim"] is not None:
-                    sim_km = round(face_match["sim"] * 100, 2)
-                    if sim_km >= 80.0:
+                    sim_km = round(float(face_match["sim"]) * 100, 2)
+                    if sim_km >= FACE_THRESHOLD:
                         result = "ALLOWED"
                         open_barrier = True
                         reason = f"Fallback FaceID thành công ({sim_km}%)"
