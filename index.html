@@ -352,6 +352,13 @@
     <script>
         const API_BASE = "/api";
 
+        // Tiện ích hiển thị: thoát ký tự HTML và biển số luôn IN HOA
+        function escapeHtml(s) {
+            return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+        }
+        const fmtPlate = p => escapeHtml((p || "").toUpperCase());
+        let residentsCache = [];
+
         // Gửi kèm ADMIN KEY cho mọi request (nhập 1 lần, lưu trong sessionStorage)
         function getAdminKey() {
             let k = sessionStorage.getItem("ADMIN_KEY");
@@ -412,7 +419,7 @@
                     <tr>
                         <td>${new Date(log.event_time).toLocaleString('vi-VN')}</td>
                         <td><span class="badge ${log.direction === 'IN' ? 'bg-primary' : 'bg-secondary'}">${log.direction}</span></td>
-                        <td><strong>${log.plate_read || 'N/A'}</strong></td>
+                        <td><strong>${fmtPlate(log.plate_read) || 'N/A'}</strong></td>
                         <td>${log.sim_bs ? log.sim_bs + '%' : '-'}</td>
                         <td>${log.sim_km ? log.sim_km + '%' : '-'}</td>
                         <td><span class="badge ${log.result === 'ALLOWED' ? 'badge-allowed' : 'badge-denied'}">${log.result}</span></td>
@@ -433,21 +440,25 @@
                     tbody.innerHTML = '<tr><td colspan="8" class="text-center text-muted">Chưa có cư dân nào đăng ký giữ xe.</td></tr>';
                     return;
                 }
+                residentsCache = list;
                 tbody.innerHTML = list.map(r => `
                     <tr>
-                        <td class="fw-bold">${r.full_name}</td>
-                        <td>${r.apartment}</td>
-                        <td>${r.phone || '-'}</td>
-                        <td><code>${r.uid_rfid || 'Chưa cấp'}</code></td>
-                        <td><span class="badge bg-dark">${r.plate_number || 'Chưa ĐK'}</span></td>
-                        <td>${r.vehicle_type || '-'}</td>
+                        <td class="fw-bold">${escapeHtml(r.full_name)}</td>
+                        <td>${escapeHtml(r.apartment)}</td>
+                        <td>${escapeHtml(r.phone) || '-'}</td>
+                        <td><code>${escapeHtml(r.uid_rfid) || 'Chưa cấp'}</code></td>
+                        <td><span class="badge bg-dark" style="letter-spacing:.5px">${fmtPlate(r.plate_number) || 'Chưa ĐK'}</span></td>
+                        <td>${escapeHtml(r.vehicle_type) || '-'}</td>
                         <td>
                             ${r.is_inside
                                 ? '<span class="badge bg-warning text-dark">Đang trong bãi</span>'
                                 : '<span class="badge bg-light text-secondary border">Bên ngoài</span>'}
                         </td>
                         <td class="text-center">
-                            <button class="btn btn-outline-danger btn-sm" onclick="cancelRegistration(${r.user_id}, '${r.full_name}')">
+                            <button class="btn btn-outline-primary btn-sm me-1" onclick="editResident(${r.user_id})">
+                                ✎ Sửa
+                            </button>
+                            <button class="btn btn-outline-danger btn-sm" onclick="cancelRegistration(${r.user_id})">
                                 🗑 Hủy ĐK
                             </button>
                         </td>
@@ -473,7 +484,7 @@
                         <td>${l.gate_name || 'Cổng #' + l.gate_id}</td>
                         <td><strong>${l.full_name || 'Khách/Chưa rõ'}</strong></td>
                         <td><code>${l.uid_rfid || '-'}</code></td>
-                        <td>${l.plate_read || '-'}</td>
+                        <td>${fmtPlate(l.plate_read) || '-'}</td>
                         <td>${l.sim_bs ? l.sim_bs + '%' : '-'}</td>
                         <td>${l.sim_km ? l.sim_km + '%' : '-'}</td>
                         <td><span class="badge ${l.result === 'ALLOWED' ? 'badge-allowed' : 'badge-denied'}">${l.result}</span></td>
@@ -583,7 +594,7 @@
                 apartment:       document.getElementById("reg-apartment").value.trim(),
                 phone:           document.getElementById("reg-phone").value.trim(),
                 uid_rfid:        document.getElementById("reg-uid").value.trim(),
-                plate_number:    document.getElementById("reg-plate").value.trim(),
+                plate_number:    document.getElementById("reg-plate").value.trim().toUpperCase(),
                 vehicle_type:    document.getElementById("reg-vehicletype").value,
                 face_embeddings: faceVectors
             };
@@ -614,7 +625,80 @@
             }
         }
 
-        async function cancelRegistration(userId, fullName) {
+        async function editResident(userId) {
+            const r = residentsCache.find(x => x.user_id === userId);
+            if (!r) return;
+            const types = ["xe máy", "ô tô", "xe đạp điện"];
+            if (r.vehicle_type && !types.includes(r.vehicle_type)) types.push(r.vehicle_type);
+            const typeOptions = types.map(t =>
+                `<option value="${escapeHtml(t)}" ${t === r.vehicle_type ? "selected" : ""}>${escapeHtml(t)}</option>`).join("");
+            const field = (id, label, value, extra = "") => `
+                <div class="text-start mb-2">
+                    <label class="form-label small fw-bold mb-1" for="${id}">${label}</label>
+                    <input id="${id}" class="form-control" value="${escapeHtml(value)}" ${extra}>
+                </div>`;
+
+            const result = await Swal.fire({
+                title: 'Chỉnh sửa thông tin cư dân',
+                html: `
+                    ${field("edit-fullname", "Họ và tên", r.full_name)}
+                    ${field("edit-apartment", "Căn hộ", r.apartment)}
+                    ${field("edit-phone", "Số điện thoại", r.phone || "")}
+                    ${field("edit-uid", "Mã thẻ RFID", r.uid_rfid || "")}
+                    ${field("edit-plate", "Biển số xe", (r.plate_number || "").toUpperCase(), 'style="text-transform:uppercase"')}
+                    <div class="text-start mb-2">
+                        <label class="form-label small fw-bold mb-1" for="edit-type">Loại xe</label>
+                        <select id="edit-type" class="form-select">${typeOptions}</select>
+                    </div>`,
+                focusConfirm: false,
+                showCancelButton: true,
+                confirmButtonText: 'Lưu thay đổi',
+                cancelButtonText: 'Hủy',
+                confirmButtonColor: '#3b82f6',
+                cancelButtonColor: '#64748b',
+                showLoaderOnConfirm: true,
+                allowOutsideClick: () => !Swal.isLoading(),
+                preConfirm: async () => {
+                    const payload = {
+                        full_name:    document.getElementById("edit-fullname").value.trim(),
+                        apartment:    document.getElementById("edit-apartment").value.trim(),
+                        phone:        document.getElementById("edit-phone").value.trim(),
+                        uid_rfid:     document.getElementById("edit-uid").value.trim(),
+                        plate_number: document.getElementById("edit-plate").value.trim().toUpperCase(),
+                        vehicle_type: document.getElementById("edit-type").value
+                    };
+                    if (!payload.full_name || !payload.apartment || !payload.uid_rfid || !payload.plate_number) {
+                        Swal.showValidationMessage("Họ tên, căn hộ, mã thẻ và biển số không được để trống!");
+                        return false;
+                    }
+                    try {
+                        const res = await apiFetch(`${API_BASE}/residents/${userId}`, {
+                            method: 'PUT',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(payload)
+                        });
+                        const data = await res.json().catch(() => ({}));
+                        if (!res.ok) {
+                            const detail = Array.isArray(data.detail) ? data.detail.map(d => d.msg).join('; ') : data.detail;
+                            Swal.showValidationMessage(detail || "Không thể cập nhật!");
+                            return false;
+                        }
+                        return true;
+                    } catch (err) {
+                        Swal.showValidationMessage("Lỗi kết nối: " + err.message);
+                        return false;
+                    }
+                }
+            });
+
+            if (result.isConfirmed && result.value === true) {
+                Swal.fire({ icon: 'success', title: 'Đã cập nhật', showConfirmButton: false, timer: 1200 });
+                loadResidents();
+            }
+        }
+
+        async function cancelRegistration(userId) {
+            const fullName = (residentsCache.find(r => r.user_id === userId) || {}).full_name || '';
             const confirm = await Swal.fire({
                 icon: 'warning',
                 title: 'Xác nhận hủy đăng ký?',
